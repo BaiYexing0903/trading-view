@@ -14,13 +14,14 @@ const PAIRS = [
 ]
 const INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d']
 const intervalSeconds: Record<string, number> = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }
-const money = (value: number) => value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const money = (value: number, digits = 2) => value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 const compact = (value: number) => new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 }).format(value)
 
 export default function App() {
   const chartHost = useRef<HTMLDivElement>(null)
   const socket = useRef<WebSocket | null>(null)
   const [pair, setPair] = useState(PAIRS[0])
+  const [availablePairs, setAvailablePairs] = useState(PAIRS)
   const [interval, setInterval] = useState('1m')
   const [ticker, setTicker] = useState<Ticker | null>(null)
   const [connected, setConnected] = useState(false)
@@ -29,6 +30,17 @@ export default function App() {
   const [clock, setClock] = useState(new Date())
   const [menuOpen, setMenuOpen] = useState(false)
   const candleData = useRef<Candle[]>([])
+
+  useEffect(() => {
+    fetch('/api/config').then((response) => response.json()).then((config: { instruments?: string[] }) => {
+      if (!config.instruments?.length) return
+      const pairs = config.instruments.map((symbol) => PAIRS.find((item) => item.symbol === symbol) ?? {
+        symbol, label: symbol.replace(/(USD|EUR|GBP|JPY|CHF|AUD|CAD)$/, ' / $1'), name: symbol, icon: '◈', color: '#8ca0b3',
+      })
+      setAvailablePairs(pairs)
+      setPair((current) => pairs.find((item) => item.symbol === current.symbol) ?? pairs[0])
+    }).catch(() => {})
+  }, [])
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000)
@@ -63,74 +75,60 @@ export default function App() {
     const pairConfig = pair
     let active = true
     let retryTimer = 0
-    let historyController: AbortController | undefined
+    candleData.current = []
+    candles.setData([])
+    volume.setData([])
+    setTicker(null)
 
     const connect = () => {
       if (!active) return
       setConnected(false)
       setLoading(true)
       setError('')
-      candleData.current = []
-      candles.setData([])
-      volume.setData([])
-      historyController = new AbortController()
-      const url = `https://api.binance.com/api/v3/klines?symbol=${pairConfig.symbol}&interval=${interval}&limit=500`
-      fetch(url, { signal: historyController.signal })
-        .then((r) => { if (!r.ok) throw new Error(`历史行情请求失败 (${r.status})`); return r.json() })
-        .then((rows: unknown[][]) => {
-          if (!active) return
-          const mapped: Candle[] = rows.map((row) => ({
-            time: Math.floor(Number(row[0]) / 1000) as UTCTimestamp,
-            open: Number(row[1]), high: Number(row[2]), low: Number(row[3]), close: Number(row[4]), volume: Number(row[5]),
-          }))
-          candleData.current = mapped
-          candles.setData(mapped)
-          volume.setData(mapped.map((item) => ({ time: item.time, value: item.volume, color: item.close >= item.open ? '#20c99740' : '#f05c7040' })))
-          chart.timeScale().fitContent()
-          setTicker((prev) => ({ price: mapped.at(-1)?.close ?? prev?.price ?? 0, change: 0, high: 0, low: 0, volume: 0, ...prev }))
-          setLoading(false)
-          const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${pairConfig.symbol.toLowerCase()}@kline_${interval}`)
-          socket.current = ws
-          ws.onopen = () => active && setConnected(true)
-          ws.onmessage = (event) => {
-            if (!active) return
-            const message = JSON.parse(event.data)
-            const k = message.k
-            if (!k) return
-            const candle: Candle = { time: Math.floor(Number(k.t) / 1000) as UTCTimestamp, open: Number(k.o), high: Number(k.h), low: Number(k.l), close: Number(k.c), volume: Number(k.v) }
-            candles.update(candle)
-            volume.update({ time: candle.time, value: candle.volume, color: candle.close >= candle.open ? '#20c99740' : '#f05c7040' })
-            const existing = candleData.current
-            if (!existing.length || existing[existing.length - 1].time !== candle.time) existing.push(candle)
-            else existing[existing.length - 1] = candle
-            const first = existing[0]
-            if (first) {
-              const opening = first.open
-              const recent = existing.slice(-1440)
-              const high = Math.max(...recent.map((item) => item.high))
-              const low = Math.min(...recent.map((item) => item.low))
-              const totalVolume = recent.reduce((sum, item) => sum + item.volume, 0)
-              setTicker({ price: candle.close, change: ((candle.close - opening) / opening) * 100, high, low, volume: totalVolume })
-            }
-          }
-          ws.onclose = () => {
-            if (!active) return
-            setConnected(false)
-            retryTimer = window.setTimeout(connect, 3000)
-          }
-          ws.onerror = () => ws.close()
-        })
-        .catch((err: unknown) => {
-          if (!active || (err instanceof Error && err.name === 'AbortError')) return
-          setLoading(false)
-          setError(err instanceof Error ? err.message : '无法获取行情')
-          retryTimer = window.setTimeout(connect, 5000)
-        })
+      const ws = new WebSocket(`${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/market?instrument=${encodeURIComponent(pairConfig.symbol)}`)
+      socket.current = ws
+      ws.onopen = () => active && setConnected(true)
+      ws.onmessage = (event) => {
+        if (!active) return
+        let message: Record<string, unknown>
+        try { message = JSON.parse(event.data) as Record<string, unknown> } catch { return }
+        if (message.type === 'status') {
+          setConnected(message.status === 'live')
+          if (message.status === 'error') { setError(String(message.message ?? 'Exness 连接失败')); setLoading(false) }
+          if (message.status === 'live') { setError(''); setLoading(false) }
+          return
+        }
+        const bid = Number(message.bid)
+        const ask = Number(message.ask)
+        const rawTime = message.timestamp ?? message.time ?? message.event_time
+        const tickTime = typeof rawTime === 'number' ? rawTime : Date.parse(String(rawTime ?? ''))
+        if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0) return
+        const price = (bid + ask) / 2
+        const digits = Number(message.digits ?? 2)
+        const seconds = intervalSeconds[interval]
+        const timestamp = Number.isFinite(tickTime) ? Math.floor(tickTime > 1e12 ? tickTime / 1000 : tickTime) : Math.floor(Date.now() / 1000)
+        const bucket = Math.floor(timestamp / seconds) * seconds as UTCTimestamp
+        const previous = candleData.current.at(-1)
+        const candle: Candle = previous?.time === bucket
+          ? { ...previous, high: Math.max(previous.high, price), low: Math.min(previous.low, price), close: price }
+          : { time: bucket, open: previous?.close ?? price, high: price, low: price, close: price, volume: 0 }
+        candles.update(candle)
+        volume.update({ time: candle.time, value: 0, color: candle.close >= candle.open ? '#20c99740' : '#f05c7040' })
+        if (!previous || previous.time !== bucket) candleData.current.push(candle)
+        else candleData.current[candleData.current.length - 1] = candle
+        setTicker({ price, change: previous ? ((price - previous.open) / previous.open) * 100 : 0, high: Math.max(previous?.high ?? price, price), low: Math.min(previous?.low ?? price, price), volume: 0 })
+        setLoading(false)
+      }
+      ws.onerror = () => setConnected(false)
+      ws.onclose = () => {
+        if (!active) return
+        setConnected(false)
+        retryTimer = window.setTimeout(connect, 3000)
+      }
     }
     connect()
     return () => {
       active = false
-      historyController?.abort()
       window.clearTimeout(retryTimer)
       socket.current?.close()
       socket.current = null
@@ -164,24 +162,24 @@ export default function App() {
               <span className="coin-icon" style={{ color: pair.color }}>{pair.icon}</span>
               <span className="pair-copy"><strong>{pair.label}</strong><small>{pair.name} <span>·</span> Spot</small></span><ChevronDown className="pair-chevron" size={15} />
             </button>
-            {menuOpen && <><button className="menu-dismiss" aria-label="关闭选择菜单" onClick={() => setMenuOpen(false)} /><div className="pair-menu">{PAIRS.map((item) => <button key={item.symbol} className={`pair-option ${item.symbol === pair.symbol ? 'selected' : ''}`} onClick={() => { setPair(item); setTicker(null); setMenuOpen(false) }}><span className="coin-icon small" style={{ color: item.color }}>{item.icon}</span><span>{item.label}<small>{item.name}</small></span><span className="pair-market">USDT</span></button>)}</div></>}
+            {menuOpen && <><button className="menu-dismiss" aria-label="关闭选择菜单" onClick={() => setMenuOpen(false)} /><div className="pair-menu">{availablePairs.map((item) => <button key={item.symbol} className={`pair-option ${item.symbol === pair.symbol ? 'selected' : ''}`} onClick={() => { setPair(item); setTicker(null); setMenuOpen(false) }}><span className="coin-icon small" style={{ color: item.color }}>{item.icon}</span><span>{item.label}<small>{item.name}</small></span><span className="pair-market">EXNESS</span></button>)}</div></>}
           </div>
           <span className="market-divider" />
-          <div className="price-block"><div className="price-main"><span>$</span>{displayPrice ? money(displayPrice) : '—'}</div><div className={`price-change ${positive ? 'up' : 'down'}`}>{positive ? <ArrowUp size={13} /> : <ArrowDown size={13} />}{change >= 0 ? '+' : ''}{change.toFixed(2)}%</div></div>
+          <div className="price-block"><div className="price-main"><span>$</span>{displayPrice ? money(displayPrice, pair.symbol.includes('JPY') ? 3 : 5) : '—'}</div><div className={`price-change ${positive ? 'up' : 'down'}`}>{positive ? <ArrowUp size={13} /> : <ArrowDown size={13} />}{change >= 0 ? '+' : ''}{change.toFixed(2)}%</div></div>
           <span className="market-divider price-divider" />
-          <div className="market-stats"><div className="stat"><span>24H HIGH</span><strong>{ticker?.high ? money(ticker.high) : '—'}</strong></div><div className="stat"><span>24H LOW</span><strong>{ticker?.low ? money(ticker.low) : '—'}</strong></div><div className="stat volume-stat"><span>24H VOLUME</span><strong>{ticker?.volume ? compact(ticker.volume) : '—'} <i>USDT</i></strong></div></div>
+          <div className="market-stats"><div className="stat"><span>当前报价</span><strong>{ticker ? money((Number((ticker as Ticker & { bid?: number }).bid) || ticker.price), 5) : '—'}</strong></div><div className="stat"><span>行情来源</span><strong>EXNESS</strong></div><div className="stat volume-stat"><span>报价类型</span><strong>BID / ASK</strong></div></div>
         </div>
         <div className="header-actions"><div className={`connection ${connected ? 'live' : 'offline'}`}>{connected ? <Wifi size={13} /> : <WifiOff size={13} />}<span>{connected ? 'LIVE' : loading ? 'CONNECTING' : 'RECONNECTING'}</span></div><button className="icon-button settings-button" aria-label="设置"><Settings2 size={17} /></button></div>
       </section>
 
       <section className="chart-panel">
-        <div className="chart-toolbar"><div className="intervals">{INTERVALS.map((item) => <button key={item} className={`interval-button ${interval === item ? 'active' : ''}`} onClick={() => setInterval(item)}>{item}</button>)}</div><span className="toolbar-separator" /><button className="toolbar-indicator"><BarChart3 size={14} /> <span>指标</span></button><div className="toolbar-spacer" /><div className="chart-status"><span className="chart-dot" /> BINANCE <span className="chart-status-divider">/</span> {pair.symbol} <span className="chart-status-divider">·</span> {interval}</div><button className="icon-button expand-button" onClick={() => chartHost.current?.requestFullscreen?.()} aria-label="全屏"><Maximize2 size={15} /></button></div>
+        <div className="chart-toolbar"><div className="intervals">{INTERVALS.map((item) => <button key={item} className={`interval-button ${interval === item ? 'active' : ''}`} onClick={() => setInterval(item)}>{item}</button>)}</div><span className="toolbar-separator" /><button className="toolbar-indicator"><BarChart3 size={14} /> <span>指标</span></button><div className="toolbar-spacer" /><div className="chart-status"><span className="chart-dot" /> EXNESS <span className="chart-status-divider">/</span> {pair.symbol} <span className="chart-status-divider">·</span> {interval}</div><button className="icon-button expand-button" onClick={() => chartHost.current?.requestFullscreen?.()} aria-label="全屏"><Maximize2 size={15} /></button></div>
         <div className="chart-legend"><span className="legend-pair">{pair.label}</span>{currentCandle && <><span className="legend-item">O <b className={currentCandle.close >= currentCandle.open ? 'up-text' : 'down-text'}>{money(currentCandle.open)}</b></span><span className="legend-item">H <b className="up-text">{money(currentCandle.high)}</b></span><span className="legend-item">L <b className="down-text">{money(currentCandle.low)}</b></span><span className="legend-item">C <b className={currentCandle.close >= currentCandle.open ? 'up-text' : 'down-text'}>{money(currentCandle.close)}</b></span><span className="legend-item volume-legend">VOL <b>{compact(currentCandle.volume)}</b></span></>}</div>
-        <div className="chart-body"><div ref={chartHost} className="chart-host" />{loading && <div className="chart-overlay"><span className="loading-ring" /><span>正在连接市场数据…</span></div>}{error && !loading && <div className="chart-overlay error-overlay"><span className="error-icon"><Radio size={19} /></span><strong>行情连接中断</strong><span>{error} · 请检查网络后重试</span><button onClick={reconnect}><RefreshCw size={13} /> 重新连接</button></div>}<div className="chart-watermark"><span className="watermark-icon"><Activity size={19} /></span><span>LIGHTWEIGHT <b>CHARTS</b></span></div><div className="chart-corner"><Clock3 size={12} /> UTC</div></div>
-        <div className="chart-footer"><span><span className="footer-green-dot" /> 实时数据</span><span className="footer-source">由 <b>BINANCE</b> 提供行情</span><span className="footer-right">Lightweight Charts™</span></div>
+        <div className="chart-body"><div ref={chartHost} className="chart-host" />{loading && <div className="chart-overlay"><span className="loading-ring" /><span>{loading ? '等待 Exness 行情…' : '行情数据暂不可用'}</span></div>}{error && !loading && <div className="chart-overlay error-overlay"><span className="error-icon"><Radio size={19} /></span><strong>Exness 行情连接中</strong><span>{error || '等待实时行情'} · 请检查服务端 API 配置</span><button onClick={reconnect}><RefreshCw size={13} /> 重新连接</button></div>}<div className="chart-watermark"><span className="watermark-icon"><Activity size={19} /></span><span>LIGHTWEIGHT <b>CHARTS</b></span></div><div className="chart-corner"><Clock3 size={12} /> UTC</div></div>
+        <div className="chart-footer"><span><span className="footer-green-dot" /> 实时数据</span><span className="footer-source"><span>EXNESS TICKS</span></span><span className="footer-right">Lightweight Charts™</span></div>
       </section>
 
-      <footer className="app-footer"><span>行情仅供参考，不构成投资建议。</span><span>数据源：Binance Public API <i>·</i> {connected ? 'WebSocket 实时推送' : '正在连接 WebSocket'}</span></footer>
+      <footer className="app-footer"><span>行情仅供参考，不构成投资建议。</span><span>数据源：Exness Trading API <i>·</i> {connected ? 'WebSocket 实时推送' : '正在连接 WebSocket'}</span></footer>
     </main>
   )
 }
