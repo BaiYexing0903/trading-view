@@ -41,15 +41,36 @@ const server = createServer(async (req, res) => {
     } catch (error) { return json(res, 502, { error: error instanceof Error ? error.message : '行情请求失败' }) }
   }
   if (url.pathname === '/api/news' && req.method === 'GET') {
+    const gdeltUrl = new URL('https://api.gdeltproject.org/api/v2/doc/doc')
+    gdeltUrl.searchParams.set('query', 'gold OR XAU OR bullion OR "Federal Reserve" OR inflation'); gdeltUrl.searchParams.set('mode', 'ArtList'); gdeltUrl.searchParams.set('format', 'json'); gdeltUrl.searchParams.set('sort', 'DateDesc'); gdeltUrl.searchParams.set('maxrecords', '20'); gdeltUrl.searchParams.set('timespan', '24h')
     try {
-      const query = 'gold OR XAU OR bullion OR "Federal Reserve" OR inflation'
-      const api = new URL('https://api.gdeltproject.org/api/v2/doc/doc')
-      api.searchParams.set('query', query); api.searchParams.set('mode', 'ArtList'); api.searchParams.set('format', 'json'); api.searchParams.set('sort', 'DateDesc'); api.searchParams.set('maxrecords', '20'); api.searchParams.set('timespan', '24h')
-      const response = await fetch(api, { headers: { 'user-agent': 'AurumTerminal/0.2 personal research dashboard' }, signal: AbortSignal.timeout(15000) })
-      if (!response.ok) return json(res, 502, { error: `GDELT 新闻请求失败 (${response.status})` })
-      const data = await response.json() as any
-      const articles = (data.articles || []).map((item: any) => ({ title: item.title, url: item.url, domain: item.domain, source: item.source || item.domain, publishedAt: item.seendate, language: item.language, tone: Number(item.tone) })).filter((item: any) => item.title && item.url)
-      return json(res, 200, { provider: 'GDELT', updatedAt: new Date().toISOString(), articles })
+      let articles: any[] = []
+      let provider = 'GDELT'
+      let gdeltStatus = 0
+      try {
+        const gdeltResponse = await fetch(gdeltUrl, { headers: { 'user-agent': 'AurumTerminal/0.2 personal research dashboard' }, signal: AbortSignal.timeout(5000) })
+        gdeltStatus = gdeltResponse.status
+        if (gdeltResponse.ok) {
+          const data = await gdeltResponse.json() as any
+          articles = (data.articles || []).map((item: any) => ({ title: item.title, url: item.url, domain: item.domain, source: item.source || item.domain, publishedAt: item.seendate, language: item.language, tone: Number(item.tone) })).filter((item: any) => item.title && item.url)
+        }
+      } catch { gdeltStatus = 0 }
+      if (!articles.length) {
+        provider = 'Google News RSS'
+        const rssUrl = new URL('https://news.google.com/rss/search')
+        rssUrl.searchParams.set('q', 'gold OR XAU OR bullion when:1d'); rssUrl.searchParams.set('hl', 'en-US'); rssUrl.searchParams.set('gl', 'US'); rssUrl.searchParams.set('ceid', 'US:en')
+        const rssResponse = await fetch(rssUrl, { headers: { 'user-agent': 'Mozilla/5.0 AurumTerminal/0.2' }, signal: AbortSignal.timeout(9000) })
+        if (!rssResponse.ok) return json(res, 502, { error: gdeltStatus ? `GDELT ${gdeltStatus}; Google News RSS ${rssResponse.status}` : `GDELT unreachable; Google News RSS ${rssResponse.status}` })
+        const xml = await rssResponse.text()
+        const entities = (s: string) => s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\\d+);/g, (_: string, n: string) => String.fromCodePoint(Number(n)))
+        articles = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 20).map(match => {
+          const tag = (name: string) => entities(match[1].match(new RegExp(`<${name}>([\\s\\S]*?)<\\/${name}>`))?.[1]?.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1') || '')
+          const title = tag('title'); const rawLink = tag('link'); const pubDate = tag('pubDate')
+          const parts = title.match(/^(.*)\\s+-\\s+([^-]+)$/)
+          return { title: parts?.[1] || title, source: parts?.[2]?.trim() || 'Google News', domain: (() => { try { return new URL(rawLink).hostname } catch { return '' } })(), url: rawLink, publishedAt: pubDate ? new Date(pubDate).toISOString() : new Date().toISOString() }
+        }).filter(item => item.title && item.url)
+      }
+      return json(res, 200, { provider, updatedAt: new Date().toISOString(), articles })
     } catch (error) { return json(res, 502, { error: error instanceof Error ? error.message : '新闻请求失败' }) }
   }
   if (url.pathname === '/api/analyze' && req.method === 'POST') {
