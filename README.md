@@ -7,8 +7,7 @@ Personal XAUUSD chart and market research dashboard.
 1. Install dependencies: `npm install`
 2. Copy `.env.example` to `.env`.
 3. Fill in the provider credentials described below.
-4. Start the API with `npm run server`.
-5. In another terminal, start Vite with `npm run dev` and open the URL it prints.
+For local development, run `npm run dev`; this starts both the API server and Vite together.
 
 For production, run `npm run build` then `npm start`. The Node server serves `dist/` and the API on the same port.
 
