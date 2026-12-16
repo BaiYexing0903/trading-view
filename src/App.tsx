@@ -1,28 +1,24 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Bell, BookOpen, BrainCircuit,
-  CalendarDays, Check, ChevronDown, CircleHelp, Clock3, Crosshair, Expand, Globe2,
+  Check, CalendarDays, ChevronDown, CircleHelp, Clock3, Crosshair, Expand, Globe2,
   LayoutDashboard, LineChart, Menu, MoreHorizontal, Newspaper, Plus, Radio, Search,
-  Settings2, ShieldAlert, Sparkles, Target, TrendingUp, X,
+  Settings2, ShieldAlert, Sparkles, Target, X,
 } from 'lucide-react'
 
-type Candle = { open: number; close: number; high: number; low: number; volume: number }
-const makeCandles = (): Candle[] => {
-  let price = 3328
-  return Array.from({ length: 64 }, (_, i) => {
-    const drift = i > 45 ? 0.23 : i > 30 ? -0.08 : 0.04
-    const move = (Math.sin(i * 1.7) * 2.4 + Math.cos(i * 0.73) * 1.6 + drift) * (i > 52 ? 1.25 : 1)
-    const open = price
-    const close = open + move
-    const candle = { open, close, high: Math.max(open, close) + 0.8 + Math.abs(Math.sin(i)) * 1.4, low: Math.min(open, close) - 0.7 - Math.abs(Math.cos(i)) * 1.1, volume: 18 + Math.abs(move) * 16 + Math.abs(Math.sin(i * 3)) * 32 }
-    price = close
-    return candle
-  })
-}
+type Candle = { open: number; close: number; high: number; low: number; volume: number; time?: string }
+type Article = { title: string; url: string; source: string; publishedAt: string; tone?: number }
+type StoredPlan = { id: string; side: string; entry: string; stop: string; target: string; risk: string; createdAt: string; note: string }
+type AppConfig = { marketConfigured: boolean; marketSymbol: string; aiConfigured: boolean; aiModel: string; newsProvider: string }
+const defaultConfig: AppConfig = { marketConfigured: false, marketSymbol: 'XAU/USD', aiConfigured: false, aiModel: 'gpt-4o-mini', newsProvider: 'GDELT' }
+const tfMap: Record<string, string> = { '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '1H': '1h', '4H': '4h', '1D': '1day', '1W': '1week' }
+const formatTime = (value?: string) => value ? (value.includes('T') ? value.slice(11, 16) : value.slice(-5)) : ''
+const readPlans = (): StoredPlan[] => { try { return JSON.parse(localStorage.getItem('aurum.tradePlans') || '[]') as StoredPlan[] } catch { return [] } }
 
-function Chart({ timeframe }: { timeframe: string }) {
-  const candles = useMemo(makeCandles, [timeframe])
+function Chart({ timeframe, candles: realCandles }: { timeframe: string; candles?: Candle[] }) {
+  const candles = realCandles || []
   const width = 940, height = 420, left = 30, right = 74, top = 22, bottom = 38
+  if (!candles.length) return <div className="chart-wrap chart-empty"><div><LineChart size={24}/><strong>行情数据未连接</strong><span>配置 Twelve Data API Key 并启动 API 服务后显示 XAUUSD K 线。</span></div></div>
   const min = Math.min(...candles.map(c => c.low)) - 2
   const max = Math.max(...candles.map(c => c.high)) + 2
   const xStep = (width - left - right) / candles.length
@@ -33,6 +29,7 @@ function Chart({ timeframe }: { timeframe: string }) {
     const slice = candles.slice(Math.max(0, i - 11), i + 1)
     return `${left + i * xStep + xStep / 2},${y(slice.reduce((sum, c) => sum + c.close, 0) / slice.length)}`
   }).join(' ')
+  if (!candles.length) return <div className="chart-wrap chart-empty"><div><LineChart size={24}/><strong>行情数据未连接</strong><span>配置 Twelve Data API Key 并启动 API 服务后显示 XAUUSD K 线。</span></div></div>
   return <div className="chart-wrap">
     <svg className="chart-svg" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label={`${timeframe} 黄金蜡烛图`}>
       <defs><linearGradient id="area" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#d6aa61" stopOpacity=".12"/><stop offset="100%" stopColor="#d6aa61" stopOpacity="0"/></linearGradient></defs>
@@ -49,12 +46,6 @@ function Chart({ timeframe }: { timeframe: string }) {
   </div>
 }
 
-const news = [
-  { time: '14:30', tag: '美国数据', title: '美国核心 PCE 物价指数（年率）', detail: '前值 2.8% · 预期 2.7%', impact: 'high', tone: 'red' },
-  { time: '16:00', tag: '美联储', title: '美联储理事 Waller 发表讲话', detail: '关注利率路径与通胀措辞', impact: 'medium', tone: 'amber' },
-  { time: '22:00', tag: '美国数据', title: '密歇根大学消费者信心指数', detail: '前值 57.9 · 预期 58.5', impact: 'low', tone: 'blue' },
-]
-
 function App() {
   const [timeframe, setTimeframe] = useState('15m')
   const [activeNav, setActiveNav] = useState('市场总览')
@@ -66,11 +57,71 @@ function App() {
   const [entry, setEntry] = useState('3326.50')
   const [stop, setStop] = useState('3318.00')
   const [target, setTarget] = useState('3343.00')
+  const [config, setConfig] = useState<AppConfig>(defaultConfig)
+  const [candles, setCandles] = useState<Candle[]>([])
+  const [marketMeta, setMarketMeta] = useState<{ symbol: string; updatedAt: string; source: string } | null>(null)
+  const [marketError, setMarketError] = useState('')
+  const [articles, setArticles] = useState<Article[]>([])
+  const [newsError, setNewsError] = useState('')
+  const [newsLoading, setNewsLoading] = useState(false)
+  const [aiResult, setAiResult] = useState('')
+  const [aiError, setAiError] = useState('')
+  const [aiLoading, setAiLoading] = useState(false)
+  const [plans, setPlans] = useState<StoredPlan[]>(readPlans)
+  const [planNotice, setPlanNotice] = useState('')
+  const currentPrice = candles.length ? candles[candles.length - 1].close : null
+  const dailyOpen = candles[0]?.open
+  const highest = candles.length ? Math.max(...candles.map(c => c.high)) : null
+  const lowest = candles.length ? Math.min(...candles.map(c => c.low)) : null
+  const priceChange = currentPrice !== null && dailyOpen ? currentPrice - dailyOpen : null
+  const pricePercent = priceChange !== null && dailyOpen ? priceChange / dailyOpen * 100 : null
+  const savePlans = (next: StoredPlan[]) => { setPlans(next); localStorage.setItem('aurum.tradePlans', JSON.stringify(next)) }
+  const loadNews = async () => {
+    setNewsLoading(true); setNewsError('')
+    try { const response = await fetch('/api/news'); const data = await response.json(); if (!response.ok) throw new Error(data.error || '新闻获取失败'); setArticles(data.articles || []) }
+    catch (error) { setNewsError(error instanceof Error ? error.message : '新闻获取失败') }
+    finally { setNewsLoading(false) }
+  }
+  useEffect(() => {
+    let alive = true
+    fetch('/api/config').then(r => r.json()).then(data => { if (alive) setConfig({ ...defaultConfig, ...data }) }).catch(() => {})
+    return () => { alive = false }
+  }, [])
+  useEffect(() => { loadNews() }, [])
+  useEffect(() => {
+    let alive = true
+    const loadMarket = async () => {
+      if (!config.marketConfigured) { setMarketError(''); setCandles([]); setMarketMeta(null); return }
+      try {
+        const response = await fetch(`/api/market?interval=${encodeURIComponent(tfMap[timeframe] || '15min')}`)
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.error || '行情获取失败')
+        if (alive) { setCandles(data.values || []); setMarketMeta({ symbol: data.symbol, updatedAt: data.updatedAt, source: data.source }); setMarketError('') }
+      } catch (error) { if (alive) setMarketError(error instanceof Error ? error.message : '行情获取失败') }
+    }
+    void loadMarket()
+    const timer = window.setInterval(loadMarket, 60000)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [config.marketConfigured, timeframe])
+  const requestAnalysis = async () => {
+    setAiLoading(true); setAiError('')
+    try {
+      const response = await fetch('/api/analyze', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ symbol: marketMeta?.symbol || config.marketSymbol, timeframe, currentPrice, candles: candles.slice(-40), news: articles.slice(0, 10).map(a => ({ title: a.title, source: a.source, publishedAt: a.publishedAt, url: a.url })) }) })
+      const data = await response.json(); if (!response.ok) throw new Error(data.error || 'AI 分析失败')
+      setAiResult(data.analysis || 'AI 服务未返回分析文本。')
+    } catch (error) { setAiError(error instanceof Error ? error.message : 'AI 分析失败') }
+    finally { setAiLoading(false) }
+  }
+  const addPlan = () => {
+    const plan: StoredPlan = { id: crypto.randomUUID(), side, entry, stop, target, risk: '1%', createdAt: new Date().toISOString(), note: '' }
+    savePlans([plan, ...plans]); setPlanNotice('交易计划已保存在此浏览器'); setModal(false); window.setTimeout(() => setPlanNotice(''), 2600)
+  }
   const riskReward = (Number(target) - Number(entry)) / (Number(entry) - Number(stop))
   const nav = [{ label: '市场总览', icon: LayoutDashboard }, { label: '图表分析', icon: LineChart }, { label: '经济日历', icon: CalendarDays }, { label: '交易日志', icon: BookOpen }]
   const periods = ['1m', '5m', '15m', '30m', '1H', '4H', '1D', '1W']
 
   return <div className="app-shell">
+    {mobileMenu && <button className="mobile-scrim" aria-label="关闭菜单" onClick={() => setMobileMenu(false)}/>}
     <aside className={`sidebar ${mobileMenu ? 'sidebar-open' : ''}`}>
       <a className="brand" href="#top"><span className="brand-mark"><span/><span/><span/></span><span className="brand-word">AURUM<span className="brand-dot">.</span><small>TRADING DESK</small></span></a>
       <div className="workspace-label">WORKSPACE <ChevronDown size={13}/></div>
@@ -78,37 +129,38 @@ function App() {
       <div className="nav-caption">工作台</div>
       <nav>{nav.map(item => <button key={item.label} onClick={() => { setActiveNav(item.label); setMobileMenu(false) }} className={`nav-item ${activeNav === item.label ? 'active' : ''}`}><item.icon size={17}/><span>{item.label}</span>{item.label === '经济日历' && <span className="nav-count">3</span>}</button>)}</nav>
       <div className="nav-caption watch-caption">自选市场 <Plus size={14}/></div>
-      <button className="watch-item selected"><span className="watch-icon gold-icon">Au</span><span className="watch-name"><strong>XAUUSD</strong><small>Gold / U.S. Dollar</small></span><span className="watch-change positive">+0.42%</span></button>
+      <button className="watch-item selected"><span className="watch-icon gold-icon">Au</span><span className="watch-name"><strong>XAUUSD</strong><small>Gold / U.S. Dollar</small></span><div className="watch-change positive">{marketMeta && pricePercent !== null ? `${pricePercent >= 0 ? '+' : ''}${pricePercent.toFixed(2)}%` : '—'}</div></button>
       <button className="watch-item"><span className="watch-icon">€</span><span className="watch-name"><strong>EURUSD</strong><small>Euro / U.S. Dollar</small></span><span className="watch-change negative">−0.18%</span></button>
       <button className="watch-item"><span className="watch-icon">₿</span><span className="watch-name"><strong>BTCUSD</strong><small>Bitcoin / U.S. Dollar</small></span><span className="watch-change positive">+1.26%</span></button>
-      <div className="sidebar-bottom"><div className="connection"><span className="connection-dot"/><span>演示行情 · 延迟数据</span><CircleHelp size={14}/></div><button className="nav-item settings"><Settings2 size={17}/><span>设置与数据源</span></button><div className="user-row"><div className="user-avatar">L</div><span><strong>Local Trader</strong><small>Personal plan</small></span><MoreHorizontal size={17} className="more-icon"/></div></div>
+      <div className="sidebar-bottom"><div className="connection"><span className="connection-dot"/>{marketMeta ? `Twelve Data · ${marketMeta.symbol}` : '行情未连接'}<CircleHelp size={14}/></div><button className="nav-item settings" onClick={() => window.alert('服务器配置：复制 .env.example 为 .env，填写 TWELVE_DATA_API_KEY、OPENAI_API_KEY 后重启 npm run server。')}><Settings2 size={17}/><span>设置与数据源</span></button><div className="user-row"><div className="user-avatar">L</div><span><strong>Local Trader</strong><small>Personal plan</small></span><MoreHorizontal size={17} className="more-icon"/></div></div>
     </aside>
 
     <main className="main-content" id="top">
-      <header className="topbar"><div className="topbar-left"><button className="mobile-menu" onClick={() => setMobileMenu(!mobileMenu)}><Menu size={19}/></button><div className="breadcrumb">工作台 <span>/</span> <strong>{activeNav}</strong></div></div><div className="topbar-right"><div className="market-status"><span className="connection-dot"/>市场已开盘</div><button className="icon-button" aria-label="搜索"><Search size={17}/></button><button className="icon-button notification" aria-label="通知"><Bell size={17}/><i/></button><div className="top-avatar">L</div></div></header>
+      <header className="topbar"><div className="topbar-left"><button className="mobile-menu" onClick={() => setMobileMenu(!mobileMenu)}><Menu size={19}/></button><div className="breadcrumb">工作台 <span>/</span> <strong>{activeNav}</strong></div></div><div className="topbar-right"><div className="market-status"><span className={`connection-dot ${marketMeta ? '' : 'offline-dot'}`}/>{marketMeta ? '行情已连接' : '行情未连接'}</div><button className="icon-button" aria-label="搜索"><Search size={17}/></button><button className="icon-button notification" aria-label="通知"><Bell size={17}/><i/></button><div className="top-avatar">L</div></div></header>
 
       <div className="page-content">
-        <section className="instrument-header"><div className="instrument-title"><div className="instrument-emblem">Au</div><div><div className="eyebrow">SPOT METALS <span>·</span> OTC</div><h1>黄金 <span className="ticker">XAUUSD</span><ChevronDown size={18}/></h1></div></div><div className="instrument-price"><div className="price-primary">3,328.64 <span className="change-pill"><ArrowUpRight size={14}/> +13.82 (0.42%)</span></div><div className="price-secondary">买入 3,328.78 <span/> 卖出 3,328.50 <span className="spread">点差 0.28</span></div></div><div className="header-actions"><button className="outline-button" onClick={() => setModal(true)}><Plus size={15}/> 交易计划</button><button className="square-button"><Bell size={16}/></button><button className="square-button"><MoreHorizontal size={17}/></button></div></section>
+        <section className="instrument-header"><div className="instrument-title"><div className="instrument-emblem">Au</div><div><div className="eyebrow">SPOT METALS <span>·</span> OTC</div><h1>黄金 <span className="ticker">XAUUSD</span><ChevronDown size={18}/></h1></div></div><div className="instrument-price"><div className="price-primary">{currentPrice !== null ? currentPrice.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '行情未连接'} {priceChange !== null && pricePercent !== null && <span className={`change-pill ${priceChange < 0 ? 'down-pill' : ''}`}><ArrowUpRight size={14}/> {priceChange >= 0 ? '+' : ''}{priceChange.toFixed(2)} ({pricePercent >= 0 ? '+' : ''}{pricePercent.toFixed(2)}%)</span>}</div><div className="price-secondary">{marketMeta ? `${marketMeta.source} · ${marketMeta.updatedAt.slice(11, 19)} UTC` : '请配置 Twelve Data API Key'}{marketError && <span className="market-error"> · {marketError}</span>}</div></div><div className="header-actions"><button className="outline-button" onClick={() => setModal(true)}><Plus size={15}/> 交易计划</button><button className="square-button"><Bell size={16}/></button><button className="square-button"><MoreHorizontal size={17}/></button></div></section>
 
-        <div className="market-strip"><div><span>今日开盘</span><strong>3,314.82</strong></div><div><span>最高</span><strong className="up-text">3,336.15</strong></div><div><span>最低</span><strong>3,309.47</strong></div><div><span>振幅</span><strong>0.81%</strong></div><div><span>上次更新</span><strong className="mono">14:08:32 <span className="live-dot"/></strong></div><div className="session-tag"><Globe2 size={13}/> 伦敦时段</div></div>
+        <div className="market-strip"><div><span>当前周期开盘</span><strong>{dailyOpen?.toFixed(2) || '—'}</strong></div><div><span>周期最高</span><strong className="up-text">{highest?.toFixed(2) || '—'}</strong></div><div><span>周期最低</span><strong>{lowest?.toFixed(2) || '—'}</strong></div><div><span>涨跌幅</span><strong>{pricePercent !== null ? `${pricePercent >= 0 ? '+' : ''}${pricePercent.toFixed(2)}%` : '—'}</strong></div><div><span>数据更新时间</span><strong className="mono">{marketMeta ? marketMeta.updatedAt.slice(11, 19) : '未连接'} <span className={`live-dot ${marketMeta ? '' : 'offline-dot'}`}/></strong></div><div className="session-tag"><Globe2 size={13}/> {marketMeta?.source || '数据源未连接'}</div></div>
 
         <section className="workspace-grid">
-          <div className="chart-panel panel"><div className="panel-heading chart-heading"><div className="chart-title"><div className="gold-mini">Au</div><div><strong>黄金兑美元</strong><span className="chart-symbol">OANDA · XAUUSD</span></div></div><div className="timeframes">{periods.map(p => <button key={p} onClick={() => setTimeframe(p)} className={timeframe === p ? 'selected-period' : ''}>{p}</button>)}</div><div className="chart-tools"><button title="指标"><Activity size={16}/></button><button title="全屏"><Expand size={15}/></button><button title="更多"><MoreHorizontal size={17}/></button></div></div><div className="chart-subtools"><div className="candle-select"><span className="candle-glyph">▮</span> 蜡烛图 <ChevronDown size={13}/></div><div className="indicator-tags"><span><i className="legend-gold"/> XAUUSD</span><span><i className="legend-blue"/> EMA 12</span><button>＋ 添加指标</button></div><div className="chart-live"><span className="live-dot"/> 实时报价</div></div><Chart timeframe={timeframe}/><div className="chart-footer"><span>时间 (UTC+8)</span><div><button>−</button><button>＋</button><button>‹</button><button>›</button></div><span>自动 <ChevronDown size={12}/></span></div><div className="chart-legend"><span><i className="legend-green"/> 看涨</span><span><i className="legend-red"/> 看跌</span><span><i className="legend-gold"/> EMA (12)</span><span className="chart-disclaimer">示意行情 · 非实时交易数据</span></div></div>
+          <div className="chart-panel panel"><div className="panel-heading chart-heading"><div className="chart-title"><div className="gold-mini">Au</div><div><strong>黄金兑美元</strong><span className="chart-symbol">{marketMeta?.source || config.marketSymbol} · {marketMeta?.symbol || config.marketSymbol}</span></div></div><div className="timeframes">{periods.map(p => <button key={p} onClick={() => setTimeframe(p)} className={timeframe === p ? 'selected-period' : ''}>{p}</button>)}</div><div className="chart-tools"><button title="指标"><Activity size={16}/></button><button title="全屏"><Expand size={15}/></button><button title="更多"><MoreHorizontal size={17}/></button></div></div><div className="chart-subtools"><div className="candle-select"><span className="candle-glyph">▮</span> 蜡烛图 <ChevronDown size={13}/></div><div className="indicator-tags"><span><i className="legend-gold"/> XAUUSD</span><span><i className="legend-blue"/> EMA 12</span><button>＋ 添加指标</button></div><div className="chart-live"><span className={`live-dot ${marketMeta ? '' : 'offline-dot'}`}/> {marketMeta ? `更新于 ${marketMeta.updatedAt.slice(11, 16)}` : '等待连接'}</div></div><Chart timeframe={timeframe} candles={candles}/><div className="chart-footer"><span>时间 (UTC+8)</span><div><button>−</button><button>＋</button><button>‹</button><button>›</button></div><span>自动 <ChevronDown size={12}/></span></div><div className="chart-legend"><span><i className="legend-green"/> 看涨</span><span><i className="legend-red"/> 看跌</span><span><i className="legend-gold"/> EMA (12)</span><span className="chart-disclaimer">{marketMeta ? `数据源：${marketMeta.source}` : '行情未连接 · 图表为空'}</span></div></div>
 
-          <aside className="analysis-column"><div className="panel sentiment-panel"><div className="section-title"><div><span className="section-icon purple"><BrainCircuit size={16}/></span><strong>AI 市场观点</strong></div><button className="ghost-icon"><MoreHorizontal size={17}/></button></div><div className="sentiment-main"><div className="sentiment-ring"><div><strong>偏多</strong><span>综合倾向</span></div></div><div className="sentiment-copy"><div className="sentiment-score">62<span>/100</span></div><div className="score-caption">多空情绪指数</div><div className="sentiment-change"><TrendingUp size={13}/> 较上周期 +8</div></div></div><div className="sentiment-meter"><span/><i/></div><div className="sentiment-scale"><span>看空</span><span>中性</span><span>看多</span></div><div className="sentiment-note"><Sparkles size={14}/><span>美元回落与避险需求为金价提供支撑，短线留意数据公布前的波动收敛。</span></div><div className="ai-updated">基于演示数据生成 · 尚未连接 AI 服务</div></div>
+          <aside className="analysis-column"><div className="panel sentiment-panel"><div className="section-title"><div><span className="section-icon purple"><BrainCircuit size={16}/></span><strong>AI 市场观点</strong></div><button className="ghost-icon"><MoreHorizontal size={17}/></button></div><div className="sentiment-main"><div className="sentiment-ring"><div><strong>待分析</strong><span>连接 AI 后生成</span></div></div><div className="sentiment-copy"><div className="sentiment-score">—<span>/100</span></div><div className="score-caption">暂无线性评分</div><div className="sentiment-change"><Activity size={13}/> 基于行情与新闻生成</div></div></div><div className="sentiment-note"><Sparkles size={14}/><span>{aiResult || (config.aiConfigured ? 'AI 服务已配置，生成分析以获取市场观点。' : '请配置 AI API Key 后生成分析。')}</span></div><div className="ai-updated">{config.aiConfigured ? `模型：${config.aiModel}` : 'AI 服务未配置 · 不显示演示结论'}</div></div>
 
-            <div className="panel levels-panel"><div className="section-title"><div><span className="section-icon amber"><Crosshair size={15}/></span><strong>关键价位</strong></div><button className="text-action">图表标记 <ArrowRight size={13}/></button></div><div className="level-row resistance-row"><span className="level-badge resistance-badge">R2</span><span className="level-name">强阻力</span><strong>3,345.00</strong><span className="level-distance">+0.49%</span></div><div className="level-row resistance-row"><span className="level-badge resistance-badge">R1</span><span className="level-name">近端阻力</span><strong>3,335.50</strong><span className="level-distance">+0.21%</span></div><div className="level-row current-level"><span className="level-badge current-badge">●</span><span className="level-name">当前价格</span><strong>3,328.64</strong><span className="now-label">NOW</span></div><div className="level-row support-row"><span className="level-badge support-badge">S1</span><span className="level-name">近端支撑</span><strong>3,317.50</strong><span className="level-distance">−0.33%</span></div><div className="level-row support-row"><span className="level-badge support-badge">S2</span><span className="level-name">强支撑</span><strong>3,308.00</strong><span className="level-distance">−0.62%</span></div><div className="levels-footnote"><span className="live-dot"/> 价位来自演示数据，可手动调整</div></div></aside>
+            <div className="panel levels-panel"><div className="section-title"><div><span className="section-icon amber"><Crosshair size={15}/></span><strong>周期价位</strong></div><span className="chart-symbol">{timeframe}</span></div><div className="level-row resistance-row"><span className="level-badge resistance-badge">H</span><span className="level-name">周期高点</span><strong>{highest?.toFixed(2) || '—'}</strong><span className="level-distance">{highest && currentPrice ? `${((highest / currentPrice - 1) * 100).toFixed(2)}%` : ''}</span></div><div className="level-row resistance-row"><span className="level-badge resistance-badge">R</span><span className="level-name">近端参考阻力</span><strong>{highest && lowest ? (highest - (highest - lowest) * .25).toFixed(2) : '—'}</strong><span className="level-distance">自动</span></div><div className="level-row current-level"><span className="level-badge current-badge">●</span><span className="level-name">当前价格</span><strong>{currentPrice?.toFixed(2) || '—'}</strong><span className="now-label">NOW</span></div><div className="level-row support-row"><span className="level-badge support-badge">S</span><span className="level-name">近端参考支撑</span><strong>{highest && lowest ? (lowest + (highest - lowest) * .25).toFixed(2) : '—'}</strong><span className="level-distance">自动</span></div><div className="level-row support-row"><span className="level-badge support-badge">L</span><span className="level-name">周期低点</span><strong>{lowest?.toFixed(2) || '—'}</strong><span className="level-distance">{lowest && currentPrice ? `${((lowest / currentPrice - 1) * 100).toFixed(2)}%` : ''}</span></div><div className="levels-footnote"><span className={`live-dot ${marketMeta ? '' : 'offline-dot'}`}/> {marketMeta ? `按 ${timeframe} K 线区间计算` : '连接行情后显示实际周期价位'}</div></div></aside>
         </section>
 
-        <section className="lower-grid"><div className="panel news-panel"><div className="section-title"><div><span className="section-icon blue"><Newspaper size={15}/></span><strong>今日事件日历</strong><span className="today-tag">3 项关注</span></div><button className="text-action">完整日历 <ArrowRight size={13}/></button></div><div className="news-list">{news.map((item, i) => <div className="news-row" key={item.time}><div className="news-time mono">{item.time}<span>UTC+8</span></div><div className={`impact-dot ${item.tone}`}/><div className="news-content"><div className="news-headline"><span className={`news-tag ${item.tone}`}>{item.tag}</span><strong>{item.title}</strong></div><span className="news-detail">{item.detail}</span></div><span className={`impact-label ${item.impact}`}>{item.impact === 'high' ? '高影响' : item.impact === 'medium' ? '中影响' : '低影响'}</span><button className="ghost-icon"><ChevronDown size={15}/></button>{i < news.length - 1 && <div className="row-divider"/>}</div>)}</div><div className="news-foot"><ShieldAlert size={14}/> 经济日历为示例内容，请接入数据源后再用于交易决策。<button>设置提醒 <ArrowRight size={12}/></button></div></div>
+        <section className="lower-grid"><div className="panel news-panel"><div className="section-title"><div><span className="section-icon blue"><Newspaper size={15}/></span><strong>黄金市场新闻</strong><span className="today-tag">GDELT · 24h</span></div><button className="text-action" onClick={() => void loadNews()}>{newsLoading ? '更新中…' : '刷新新闻'} <ArrowRight size={13}/></button></div><div className="news-list">{newsLoading && <div className="empty-state">正在读取 GDELT 新闻…</div>}{newsError && <div className="empty-state error-state">{newsError}</div>}{!newsLoading && !newsError && articles.length === 0 && <div className="empty-state">最近 24 小时没有匹配新闻。</div>}{articles.slice(0, 5).map((item, i) => <a className="news-row live-news-row" href={item.url} target="_blank" rel="noreferrer" key={`${item.url}-${i}`}><div className="news-time mono">{formatTime(item.publishedAt)}<span>{item.source || 'GDELT'}</span></div><div className={`impact-dot ${item.tone !== undefined && item.tone < -2 ? 'red' : 'amber'}`}/><div className="news-content"><div className="news-headline"><span className="news-tag blue">{item.source || '新闻'}</span><strong>{item.title}</strong></div><span className="news-detail">{item.publishedAt || '最近 24 小时'} · 点击阅读原文</span></div><ArrowRight size={13} className="news-link-icon"/></a>)}</div><div className="news-foot"><ShieldAlert size={14}/> 新闻由 GDELT 汇总，请核对原文与事件时间。<button onClick={() => void loadNews()}>刷新 <ArrowRight size={12}/></button></div></div>
 
-          <div className="panel ai-panel"><div className="section-title"><div><span className="section-icon purple"><Sparkles size={15}/></span><strong>AI 分析助手</strong><span className="beta-tag">BETA</span></div><button className="ghost-icon"><MoreHorizontal size={17}/></button></div><div className="ai-tabs">{['综合分析','消息面','技术面'].map(tab => <button key={tab} onClick={() => setAiTab(tab)} className={aiTab === tab ? 'active' : ''}>{tab}</button>)}</div><div className="ai-insight"><div className="insight-label"><span className="insight-dot"/> {aiTab === '消息面' ? '消息面观察' : aiTab === '技术面' ? '技术结构' : '市场简报'} <span>· 14:05</span></div><p>{aiTab === '消息面' ? '市场关注晚间美国核心 PCE。若通胀低于预期，美元可能承压并支撑黄金；高于预期则需留意金价回撤风险。' : aiTab === '技术面' ? '15 分钟结构呈震荡偏强，价格位于 EMA12 上方。3,335.5 附近为短线阻力，回踩 3,317.5 后的反应可作为结构观察点。' : '黄金在 3,317–3,335 区间整理，短线动能略偏多。晚间核心 PCE 是潜在波动催化剂，数据公布前注意仓位与滑点风险。'}</p><div className="insight-source"><span><Check size={12}/> 引用行情结构</span><span><Clock3 size={12}/> 15m · XAUUSD</span></div></div><button className={`generate-button ${analysis ? 'done' : ''}`} onClick={() => { setAnalysis(true); setTimeout(() => setAnalysis(false), 2200) }}>{analysis ? <><Check size={15}/> 分析已更新</> : <><Sparkles size={15}/> 生成最新分析 <ArrowRight size={14}/></>}</button><div className="ai-disclaimer">AI 生成内容仅供研究参考，不构成投资建议。</div></div></section>
+          <div className="panel ai-panel"><div className="section-title"><div><span className="section-icon purple"><Sparkles size={15}/></span><strong>AI 分析助手</strong><span className="beta-tag">BETA</span></div><button className="ghost-icon"><MoreHorizontal size={17}/></button></div><div className="ai-tabs">{['综合分析','消息面','技术面'].map(tab => <button key={tab} onClick={() => setAiTab(tab)} className={aiTab === tab ? 'active' : ''}>{tab}</button>)}</div><div className="ai-insight"><div className="insight-label"><span className="insight-dot"/> {aiLoading ? '正在分析' : aiTab} <span>{aiResult ? `· ${config.aiModel}` : '· 等待生成'}</span></div><p>{aiResult || aiError || (config.aiConfigured ? '基于当前行情与最近新闻生成分析。' : 'AI 服务未配置。填写 OPENAI_API_KEY 后可使用兼容 Chat Completions 的模型服务。')}</p><div className="insight-source"><span><Check size={12}/> {candles.length ? `${candles.length} 根行情 K 线` : '行情未连接'}</span><span><Clock3 size={12}/> {timeframe} · {articles.length} 条新闻</span></div></div><button className={`generate-button ${analysis ? 'done' : ''}`} disabled={aiLoading || !config.aiConfigured} onClick={() => { setAnalysis(true); void requestAnalysis().finally(() => setAnalysis(false)) }}>{aiLoading ? <><Activity size={15}/> 分析中…</> : <><Sparkles size={15}/> 生成最新分析 <ArrowRight size={14}/></>}</button>{aiError && <div className="inline-error">{aiError}</div>}<div className="ai-disclaimer">AI 输出仅供研究参考，不构成投资建议。</div></div></section>
 
-        <footer className="page-footer"><span>© 2025 AURUM TERMINAL <span className="footer-sep">·</span> PERSONAL ANALYTICS</span><span><Radio size={12}/> DEMO MODE <span className="footer-sep">·</span> 数据源未连接</span></footer>
+        {activeNav === '交易日志' && <section className="panel plans-panel"><div className="section-title"><div><span className="section-icon amber"><Target size={15}/></span><strong>已保存的交易计划</strong><span className="today-tag">{plans.length}</span></div><button className="text-action" onClick={() => setModal(true)}><Plus size={13}/> 新建计划</button></div>{planNotice && <div className="plan-notice"><Check size={13}/>{planNotice}</div>}{plans.length === 0 ? <div className="empty-state">还没有保存的交易计划。创建计划后会保存在此浏览器中。</div> : <div className="saved-plans">{plans.map(plan => <div className="saved-plan" key={plan.id}><span className={`plan-side ${plan.side === '做多' ? 'long' : 'short'}`}>{plan.side}</span><span className="plan-date">{new Date(plan.createdAt).toLocaleString()}</span><span>入场 <b>{plan.entry}</b></span><span>止损 <b>{plan.stop}</b></span><span>止盈 <b>{plan.target}</b></span><button className="ghost-icon" aria-label="删除计划" onClick={() => savePlans(plans.filter(p => p.id !== plan.id))}><X size={14}/></button></div>)}</div>}</section>}
+        <footer className="page-footer"><span>© 2025 AURUM TERMINAL <span className="footer-sep">·</span> PERSONAL ANALYTICS</span><span><Radio size={12}/> {marketMeta ? `行情：${marketMeta.source}` : '行情未连接'} <span className="footer-sep">·</span> {articles.length ? `${articles.length} 条新闻` : 'GDELT 新闻'}</span></footer>
       </div>
     </main>
     {mobileMenu && <button className="mobile-scrim" aria-label="关闭菜单" onClick={() => setMobileMenu(false)}/>}
-    {modal && <div className="modal-backdrop" onClick={() => setModal(false)}><section className="plan-modal" onClick={e => e.stopPropagation()}><div className="modal-head"><div><span className="section-icon amber"><Target size={16}/></span><strong>新建交易计划</strong></div><button className="ghost-icon" onClick={() => setModal(false)}><X size={17}/></button></div><p className="modal-sub">为 XAUUSD 记录你的交易假设与风险边界。</p><div className="direction-toggle"><button className={side === '做多' ? 'long active' : 'long'} onClick={() => setSide('做多')}><ArrowUpRight size={15}/> 做多</button><button className={side === '做空' ? 'short active' : 'short'} onClick={() => setSide('做空')}><ArrowDownRight size={15}/> 做空</button></div><div className="form-grid"><label>入场价格<input value={entry} onChange={e => setEntry(e.target.value)} inputMode="decimal"/></label><label>止损价格<input value={stop} onChange={e => setStop(e.target.value)} inputMode="decimal"/></label><label>止盈目标<input value={target} onChange={e => setTarget(e.target.value)} inputMode="decimal"/></label><label>仓位风险<select defaultValue="1"><option value="0.5">0.5% 账户权益</option><option value="1">1% 账户权益</option><option value="2">2% 账户权益</option></select></label></div><div className="rr-summary"><span>预估风险收益比</span><strong>1 : {Number.isFinite(riskReward) && riskReward > 0 ? riskReward.toFixed(2) : '—'}</strong></div><button className="save-plan" onClick={() => setModal(false)}>保存交易计划 <ArrowRight size={15}/></button><div className="modal-note"><ShieldAlert size={13}/> 计划仅保存在当前会话，尚未接入持久化存储。</div></section></div>}
+    {modal && <div className="modal-backdrop" onClick={() => setModal(false)}><section className="plan-modal" onClick={e => e.stopPropagation()}><div className="modal-head"><div><span className="section-icon amber"><Target size={16}/></span><strong>新建交易计划</strong></div><button className="ghost-icon" onClick={() => setModal(false)}><X size={17}/></button></div><p className="modal-sub">为 XAUUSD 记录你的交易假设与风险边界。</p><div className="direction-toggle"><button className={side === '做多' ? 'long active' : 'long'} onClick={() => setSide('做多')}><ArrowUpRight size={15}/> 做多</button><button className={side === '做空' ? 'short active' : 'short'} onClick={() => setSide('做空')}><ArrowDownRight size={15}/> 做空</button></div><div className="form-grid"><label>入场价格<input value={entry} onChange={e => setEntry(e.target.value)} inputMode="decimal"/></label><label>止损价格<input value={stop} onChange={e => setStop(e.target.value)} inputMode="decimal"/></label><label>止盈目标<input value={target} onChange={e => setTarget(e.target.value)} inputMode="decimal"/></label><label>仓位风险<select defaultValue="1"><option value="0.5">0.5% 账户权益</option><option value="1">1% 账户权益</option><option value="2">2% 账户权益</option></select></label></div><div className="rr-summary"><span>预估风险收益比</span><strong>1 : {Number.isFinite(riskReward) && riskReward > 0 ? riskReward.toFixed(2) : '—'}</strong></div><button className="save-plan" onClick={addPlan}>保存交易计划 <ArrowRight size={15}/></button><div className="modal-note"><ShieldAlert size={13}/> 计划保存在当前浏览器本地，不会上传。</div></section></div>}
   </div>
 }
 
